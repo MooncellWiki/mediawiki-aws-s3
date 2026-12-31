@@ -25,8 +25,10 @@ if ( !class_exists( "\\Aws\\S3\\S3Client" ) ) {
 	require_once __DIR__ . '/../vendor/autoload.php';
 }
 
+use Aws\Exception\AwsException;
 use Aws\S3\Exception\S3Exception;
 use Aws\S3\S3Client;
+use GuzzleHttp\Exception\TransferException;
 use MediaWiki\MediaWikiServices;
 use Psr\Log\LogLevel;
 
@@ -534,6 +536,7 @@ class AmazonS3FileBackend extends FileBackendStore {
 
 		if ( $ret instanceof S3Exception ) {
 			if ( $ret->getAwsErrorCode() == 'NoSuchKey' ) {
+				$this->invalidateCacheFor( $params['src'] );
 				if ( !empty( $params['ignoreMissingSource'] ) ) {
 					return Status::newGood();
 				}
@@ -603,7 +606,7 @@ class AmazonS3FileBackend extends FileBackendStore {
 	 * @return string
 	 */
 	protected function getStatCacheKey( $src ) {
-		return $this->statCache->makeKey( 'S3FileBackend', 'StatCache', $src );
+		return $this->statCache->makeKey( 'S3FileBackend', 'StatCacheV2', $src );
 	}
 
 	/**
@@ -613,7 +616,47 @@ class AmazonS3FileBackend extends FileBackendStore {
 	 */
 	protected function invalidateCacheFor( $src ) {
 		$this->statCache->delete( $this->getStatCacheKey( $src ) );
+		$this->deleteFileCache( $src );
 		AmazonS3LocalCache::invalidate( $src );
+	}
+
+	/**
+	 * Determine whether an AwsException confirms that the target S3 object does not exist.
+	 *
+	 * Only confirmed missing-object responses return true; bucket errors (e.g. NoSuchBucket),
+	 * provider-specific 404 errors (e.g. Aliyun OSS SymlinkTargetNotExist), auth/throttle
+	 * errors (400/403/429), 5xx responses, and transport errors return false.
+	 *
+	 * @param AwsException $e
+	 * @return bool
+	 */
+	private function isMissingObjectException( AwsException $e ): bool {
+		$errorCode = $e->getAwsErrorCode();
+		$isNotFound = $errorCode === 'NotFound' ||
+			$errorCode === 'NoSuchKey' ||
+			( $e->getStatusCode() === 404 &&
+				( $errorCode === null || $errorCode === '' || $errorCode === '404' ) );
+		if ( !$isNotFound ) {
+			return false;
+		}
+
+		// Aliyun OSS encodes the real error code for bodyless HEAD 404 responses
+		// (e.g. NoSuchBucket, SymlinkTargetNotExist) as base64 XML in x-oss-err,
+		// while the AWS SDK maps every bodyless 404 to awsErrorCode='NotFound'.
+		$response = $e->getResponse();
+		if ( $response !== null && $response->hasHeader( 'x-oss-err' ) ) {
+			$decoded = base64_decode( trim( $response->getHeaderLine( 'x-oss-err' ) ), true );
+			if (
+				$decoded === false ||
+				!preg_match( '/<Code>([^<]+)<\/Code>/', $decoded, $matches )
+			) {
+				return false;
+			}
+			$ossCode = trim( $matches[1] );
+			return $ossCode === 'NoSuchKey' || $ossCode === 'NotFound';
+		}
+
+		return true;
 	}
 
 	/**
@@ -621,24 +664,35 @@ class AmazonS3FileBackend extends FileBackendStore {
 	 * @param array $params
 	 * @return array|false|null
 	 *
-	 * @phan-param array{src:string} $params
-	 * @phan-return array{mtime:string,size:int,etag:string,sha1:string}|false|null
+	 * @phan-param array{src:string,latest?:bool} $params
+	 * @phan-return array{mtime:string,size:int,etag:?string,sha1:string}|false|null
 	 */
 	protected function doGetFileStat( array $params ) {
 		$src = $params['src'];
 		$cacheKey = $this->getStatCacheKey( $src );
+		$latest = !empty( $params['latest'] );
 
-		$result = $this->statCache->get( $cacheKey );
+		$result = $latest ? false : $this->statCache->get( $cacheKey );
 
 		if ( $result === false ) {
-			// Not cached yet.
+			// Not cached yet, or caller explicitly requested the latest stat.
 			$result = $this->statUncached( $src );
-			if ( $result === false ) {
-				// File doesn't exist. This fact must be cached.
-				// Cached value must be different from "false" (which is used for "not cached yet" situation),
-				// so that we wouldn't be rechecking "does the file exist?" every time.
-				$result = 0;
+			if ( $result === null ) {
+				// Backend error: never write anything to the stat cache.
+				return null;
 			}
+
+			if ( $result === false ) {
+				// File is confirmed missing (404 / NotFound / NoSuchKey).
+				// Invalidate MediaWiki's inherited positive WAN stat cache so a
+				// latest=true check on a deleted file does not leave a stale entry.
+				$this->deleteFileCache( $src );
+				// Cached value must be different from "false" (cache miss sentinel),
+				// and uses a short TTL to limit staleness.
+				$this->statCache->set( $cacheKey, 0, 60 );
+				return false;
+			}
+
 			$this->statCache->set( $cacheKey, $result, 604800 ); // 7 days, since we invalidate the cache
 		}
 
@@ -655,7 +709,7 @@ class AmazonS3FileBackend extends FileBackendStore {
 	 * @param string $src
 	 * @return array|false|null
 	 *
-	 * @phan-return array{mtime:string,size:int,etag:string,sha1:string}|false|null
+	 * @phan-return array{mtime:string,size:int,etag:?string,sha1:string}|false|null
 	 */
 	protected function statUncached( $src ) {
 		[ $bucket, $key, ] = $this->getBucketAndObject( $src );
@@ -682,18 +736,22 @@ class AmazonS3FileBackend extends FileBackendStore {
 				'Bucket' => $bucket,
 				'Key' => $key
 			] );
-		} catch ( S3Exception $e ) {
-			if ( $e->getAwsErrorCode() != 'NotFound' ) {
-				$this->logException( $e, __METHOD__ );
+		} catch ( AwsException $e ) {
+			if ( $this->isMissingObjectException( $e ) ) {
+				return false;
 			}
 
-			return false;
+			$this->logException( $e, __METHOD__ );
+			return null;
+		} catch ( TransferException $e ) {
+			$this->logTransferException( $e, __METHOD__, $bucket, $key );
+			return null;
 		}
 
 		return [
 			'mtime' => wfTimestamp( TS_MW, $res['LastModified'] ),
 			'size' => (int)$res['ContentLength'],
-			'etag' => $res['Etag'],
+			'etag' => $res['ETag'] ?? $res['Etag'] ?? null,
 			// @phan-suppress-next-line PhanTypeMismatchDimFetch - false positive
 			'sha1' => $res['Metadata']['sha1base36'] ?? ''
 		];
@@ -997,30 +1055,37 @@ class AmazonS3FileBackend extends FileBackendStore {
 	 * @phan-param $params array{access?:bool}
 	 */
 	protected function doPublishInternal( $container, $dir, array $params ) {
-		if ( !empty( $params['access'] ) && $this->isSecure( $container ) ) {
-			// Container is currently secure, but $params say that it should be public.
-			[ $bucket, $restrictFile ] = $this->getRestrictFilePath( $container );
-
-			$this->logger->debug(
-				'S3FileBackend: doPublishInternal: deleting {file} from S3 bucket {bucket}',
-				[
-					'bucket' => $bucket,
-					'file' => $restrictFile
-				]
-			);
-
-			$ret = $this->runWithExceptionHandling( __FUNCTION__, function ()
-				use ( $bucket, $restrictFile ) {
-				return $this->getClient()->deleteObject( [
-					'Bucket' => $bucket,
-					'Key'    => $restrictFile
-				] );
-			} );
-			if ( $ret instanceof S3Exception ) {
+		if ( !empty( $params['access'] ) ) {
+			$security = $this->probeContainerSecurity( $container );
+			if ( $security === null ) {
 				return Status::newFatal( 'backend-fail-internal', $this->name );
 			}
 
-			$this->updateSecurityCache( $container, false );
+			if ( $security === true ) {
+				// Container is currently secure, but $params say that it should be public.
+				[ $bucket, $restrictFile ] = $this->getRestrictFilePath( $container );
+
+				$this->logger->debug(
+					'S3FileBackend: doPublishInternal: deleting {file} from S3 bucket {bucket}',
+					[
+						'bucket' => $bucket,
+						'file' => $restrictFile
+					]
+				);
+
+				$ret = $this->runWithExceptionHandling( __FUNCTION__, function ()
+					use ( $bucket, $restrictFile ) {
+					return $this->getClient()->deleteObject( [
+						'Bucket' => $bucket,
+						'Key'    => $restrictFile
+					] );
+				} );
+				if ( $ret instanceof S3Exception ) {
+					return Status::newFatal( 'backend-fail-internal', $this->name );
+				}
+
+				$this->updateSecurityCache( $container, false );
+			}
 		}
 
 		return Status::newGood();
@@ -1038,8 +1103,9 @@ class AmazonS3FileBackend extends FileBackendStore {
 	 * @phan-param $params array{noAccess?:bool}
 	 */
 	protected function doSecureInternal( $container, $dir, array $params ) {
-		if ( !empty( $params['noAccess'] ) && !$this->isSecure( $container ) ) {
-			// Container is currently public, but $params say that it should be secure.
+		if ( !empty( $params['noAccess'] ) && $this->probeContainerSecurity( $container ) !== true ) {
+			// Container is public or its security state could not be verified,
+			// and $params say that it should be secure: ensure .htsecure exists.
 			[ $bucket, $restrictFile ] = $this->getRestrictFilePath( $container );
 
 			$this->logger->debug(
@@ -1075,7 +1141,7 @@ class AmazonS3FileBackend extends FileBackendStore {
 	 */
 	private function getCacheKey( $container ) {
 		return $this->containerSecurityCache->makeKey(
-			'S3FileBackend', 'containerSecurity', $container );
+			'S3FileBackend', 'containerSecurityV2', $container );
 	}
 
 	/**
@@ -1104,11 +1170,13 @@ class AmazonS3FileBackend extends FileBackendStore {
 	}
 
 	/**
-	 * Determine whether S3 objects in $container should be uploaded with "private" ACL.
+	 * Probe whether S3 objects in $container should be treated as private.
+	 *
 	 * @param string $container
-	 * @return bool
+	 * @return bool|null true if confirmed private, false if confirmed public,
+	 *   null if indeterminate due to a backend or transport error (not cached).
 	 */
-	private function isSecure( $container ) {
+	private function probeContainerSecurity( $container ): ?bool {
 		if ( $this->privateWiki ) {
 			// Private wiki: all containers are secure, even in "public" and "thumb" zones.
 			return true;
@@ -1122,25 +1190,50 @@ class AmazonS3FileBackend extends FileBackendStore {
 
 		// Not found in cache. Determine from S3: if ".htsecure" file is present, then secure.
 		[ $bucket, $restrictFile ] = $this->getRestrictFilePath( $container );
+		if ( $bucket === null ) {
+			return null;
+		}
 
 		$this->logger->debug(
-			'S3FileBackend: isSecure: checking the presence of {file} in S3 bucket {bucket}',
+			'S3FileBackend: probeContainerSecurity: checking the presence of {file} in S3 bucket {bucket}',
 			[
 				'bucket' => $bucket,
 				'file' => $restrictFile
 			]
 		);
 
-		// No need to use runWithExceptionHandling() for existence checks (see doGetFileStat())
+		// Use headObject() directly instead of deprecated doesObjectExist(), which
+		// swallows 400/403(empty)/429/transport errors as false (fail-open).
 		try {
-			$isSecure = $this->getClient()->doesObjectExist( $bucket, $restrictFile );
-		} catch ( S3Exception ) {
-			/* Assume insecure. Don't cache (this may be a temporary problem). */
-			return false;
+			$this->getClient()->headObject( [
+				'Bucket' => $bucket,
+				'Key' => $restrictFile
+			] );
+			$isSecure = true;
+		} catch ( AwsException $e ) {
+			if ( $this->isMissingObjectException( $e ) ) {
+				$isSecure = false;
+			} else {
+				$this->logException( $e, __METHOD__ );
+				return null;
+			}
+		} catch ( TransferException $e ) {
+			$this->logTransferException( $e, __METHOD__, $bucket, $restrictFile );
+			return null;
 		}
 
 		$this->updateSecurityCache( $container, $isSecure );
 		return $isSecure;
+	}
+
+	/**
+	 * Determine whether S3 objects in $container should be uploaded with "private" ACL.
+	 * Fails closed (returns true) when container security cannot be determined.
+	 * @param string $container
+	 * @return bool
+	 */
+	private function isSecure( $container ) {
+		return $this->probeContainerSecurity( $container ) !== false;
 	}
 
 	/**
@@ -1202,12 +1295,12 @@ class AmazonS3FileBackend extends FileBackendStore {
 	}
 
 	/**
-	 * Record an unknown S3Exception in logs.
+	 * Record an unknown AwsException in logs.
 	 *
-	 * @param Aws\S3\Exception\S3Exception $e Exception that was thrown
+	 * @param AwsException $e Exception that was thrown
 	 * @param string $caller Function in which the exception occurred
 	 */
-	private function logException( S3Exception $e, $caller ) {
+	private function logException( AwsException $e, $caller ) {
 		$errorMessage = $e->getMessage();
 		$command = $e->getCommand();
 
@@ -1228,6 +1321,31 @@ class AmazonS3FileBackend extends FileBackendStore {
 		if ( !( defined( 'MW_PHPUNIT_TEST' ) && $e->getAwsErrorCode() == 'NoSuchBucket' ) ) {
 			trigger_error( "$caller: S3Exception: $errorMessage", E_USER_WARNING );
 		}
+	}
+
+	/**
+	 * Record a transport-level Guzzle exception in logs.
+	 *
+	 * @param TransferException $e Exception that was thrown
+	 * @param string $caller Function in which the exception occurred
+	 * @param string $bucket S3 bucket name
+	 * @param string $key S3 object key
+	 */
+	private function logTransferException( TransferException $e, $caller, $bucket, $key ) {
+		$errorMessage = $e->getMessage();
+
+		$this->logger->error(
+			'S3FileBackend: transfer exception {exception} in {func} for {bucket}/{key}: {errorMessage}',
+			[
+				'exception' => get_class( $e ),
+				'bucket' => $bucket,
+				'key' => $key,
+				'func' => $caller,
+				'errorMessage' => $errorMessage
+			]
+		);
+
+		trigger_error( "$caller: " . get_class( $e ) . ": $errorMessage", E_USER_WARNING );
 	}
 
 	/**
